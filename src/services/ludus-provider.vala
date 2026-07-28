@@ -217,10 +217,10 @@ namespace Opensprogskole {
             var from = today.add_weeks (-2);
             var to = today.add_weeks (4);
             var sb = new GLib.StringBuilder (
-                LudusEndpoints.timetable_elements (client.user_id));
+                LudusEndpoints.path_timetable (client.user_id));
             sb.append ("?fromDate=").append (from.format ("%F"));
             sb.append ("&toDate=").append (to.format ("%F"));
-            var node = yield client.get_json (sb.str);
+            var node = yield client.get_json (LudusEndpoints.Endpoint.TIMETABLE, sb.str);
             if (node.get_node_type () == Json.NodeType.ARRAY) {
                 return TimetableItem.from_json_array (node.get_array ());
             }
@@ -231,7 +231,8 @@ namespace Opensprogskole {
             var data = new AbsenceData ();
             // /fravaer/v1/bruger/{role}/{userId}/fravaersaarsager
             var node = yield client.get_json (
-                LudusEndpoints.absence_reasons (client.user_id, role));
+                LudusEndpoints.Endpoint.ABSENCE_REASONS,
+                LudusEndpoints.path_absence_reasons (client.user_id, role));
             if (node.get_node_type () == Json.NodeType.ARRAY) {
                 node.get_array ().foreach_element ((arr, i, element) => {
                     if (element.get_node_type () == Json.NodeType.OBJECT) {
@@ -243,7 +244,8 @@ namespace Opensprogskole {
             // Attendance summary is a separate endpoint; best effort.
             try {
                 var overview = yield client.get_json (
-                    LudusEndpoints.missing_absence_list (client.user_id, role));
+                    LudusEndpoints.Endpoint.MISSING_ABSENCE_LIST,
+                    LudusEndpoints.path_missing_absence_list (client.user_id, role));
                 if (overview.get_node_type () == Json.NodeType.ARRAY
                         && overview.get_array ().get_length () > 0) {
                     data.summary = (AbsenceSummary) Json.gobject_deserialize (
@@ -262,9 +264,39 @@ namespace Opensprogskole {
             return new GLib.GenericArray<GradeItem> ();
         }
 
+        /* Fetch the user's messages. GET /besked/v1/beskeder/{userId}/
+         * ?onlyUnread=false&maxNumberOfBeskeder=100 */
+        public async GLib.GenericArray<MessageItem> load_messages (bool only_unread = false)
+            throws GLib.Error {
+            var list = new GLib.GenericArray<MessageItem> ();
+            var sb = new GLib.StringBuilder (
+                LudusEndpoints.path_messages (client.user_id));
+            sb.append ("?onlyUnread=").append (only_unread.to_string ());
+            sb.append ("&maxNumberOfBeskeder=100");
+            var node = yield client.get_json (LudusEndpoints.Endpoint.MESSAGES, sb.str);
+            if (node.get_node_type () == Json.NodeType.ARRAY) {
+                node.get_array ().foreach_element ((arr, i, element) => {
+                    if (element.get_node_type () == Json.NodeType.OBJECT) {
+                        list.add (new MessageItem.from_json (element.get_object ()));
+                    }
+                });
+            }
+            return list;
+        }
+
+        /* Mark a message read/unread. PUT /besked/v1/{markAsRead|markAsUnread}/{userId}/{messageId} */
+        public async void set_message_read (int message_id, bool read) throws GLib.Error {
+            string path = read
+                ? LudusEndpoints.path_mark_read (client.user_id, message_id)
+                : LudusEndpoints.path_mark_unread (client.user_id, message_id);
+            yield client.put_json (LudusEndpoints.Endpoint.MARK_READ, path,
+                                   new Json.Node (Json.NodeType.NULL));
+        }
+
         public async UserInfoItem? load_user_info () throws GLib.Error {
             // /user/v1/{userId} — student profile.
-            var node = yield client.get_json (LudusEndpoints.user_base (client.user_id));
+            var node = yield client.get_json (LudusEndpoints.Endpoint.USER_INFO,
+                                              LudusEndpoints.user_base (client.user_id));
             if (node.get_node_type () == Json.NodeType.OBJECT) {
                 return (UserInfoItem) Json.gobject_deserialize (typeof (UserInfoItem), node);
             }
@@ -281,7 +313,8 @@ namespace Opensprogskole {
             throws GLib.Error {
             var list = new GLib.GenericArray<FutureAbsenceItem> ();
             var node = yield client.get_json (
-                LudusEndpoints.missing_absence_list (client.user_id, role));
+                LudusEndpoints.Endpoint.MISSING_ABSENCE_LIST,
+                LudusEndpoints.path_missing_absence_list (client.user_id, role));
             if (node.get_node_type () == Json.NodeType.ARRAY) {
                 node.get_array ().foreach_element ((arr, i, element) => {
                     if (element.get_node_type () == Json.NodeType.OBJECT) {
@@ -295,7 +328,8 @@ namespace Opensprogskole {
 
         public async AbsenceSettings? load_absence_settings () throws GLib.Error {
             var node = yield client.get_json (
-                LudusEndpoints.absence_modify_access (client.user_id, role));
+                LudusEndpoints.Endpoint.ABSENCE_MODIFY_ACCESS,
+                LudusEndpoints.path_absence_modify_access (client.user_id, role));
             if (node.get_node_type () == Json.NodeType.OBJECT) {
                 return (AbsenceSettings) Json.gobject_deserialize (
                     typeof (AbsenceSettings), node);

@@ -35,6 +35,7 @@ opensprogskole_vala_sources = [
   'models/absence-settings.vala',
   'models/future-absence-item.vala',
   'models/user-info-settings.vala',
+  'models/message-item.vala',
   'store/timetable-store.vala',
   'services/background-portal.vala',
   'services/connectivity.vala',

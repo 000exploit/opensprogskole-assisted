@@ -33,6 +33,10 @@ namespace Opensprogskole {
      * LudusProvider. Speaks raw JSON — turning it into models is the
      * provider's job.
      *
+     * Every authed method takes the LudusEndpoints.Endpoint it serves so a
+     * failed exchange can be reported by name (see report), mirroring the UMS
+     * client (UmsClient.report → UmsEndpoints.describe).
+     *
      * NOTE: the data endpoints' response shapes are partially mapped (see
      * docs/ludus-api.md). The token plumbing, the unauthenticated school
      * directory, and the reads/wires wired in LudusProvider are live. */
@@ -68,6 +72,7 @@ namespace Opensprogskole {
             var bytes = yield session.send_and_read_async (msg, Priority.DEFAULT,
                                                            cancellable);
             if (msg.status_code != 200) {
+                report (LudusEndpoints.Endpoint.SCHOOLS, msg, bytes);
                 throw new LudusError.HTTP ("Schools request failed (HTTP %u)"
                     .printf (msg.status_code));
             }
@@ -79,7 +84,7 @@ namespace Opensprogskole {
         }
 
         /* Authenticated GET returning the parsed JSON root. */
-        public async Json.Node get_json (string path,
+        public async Json.Node get_json (LudusEndpoints.Endpoint operation, string path,
                                          GLib.Cancellable? cancellable = null)
             throws GLib.Error {
             var msg = new Soup.Message ("GET", LudusConfig.API_GATEWAY + path);
@@ -87,6 +92,7 @@ namespace Opensprogskole {
             var bytes = yield session.send_and_read_async (msg, Priority.DEFAULT,
                                                            cancellable);
             if (msg.status_code != 200) {
+                report (operation, msg, bytes);
                 throw new LudusError.HTTP ("HTTP %u for %s".printf (msg.status_code, path));
             }
             var root = parse (bytes);
@@ -97,7 +103,8 @@ namespace Opensprogskole {
         }
 
         /* Authenticated POST (JSON body) returning the parsed JSON root. */
-        public async Json.Node post_json (string path, Json.Node body,
+        public async Json.Node post_json (LudusEndpoints.Endpoint operation,
+                                          string path, Json.Node body,
                                           GLib.Cancellable? cancellable = null)
             throws GLib.Error {
             var gen = new Json.Generator ();
@@ -110,13 +117,15 @@ namespace Opensprogskole {
             var bytes = yield session.send_and_read_async (msg, Priority.DEFAULT,
                                                            cancellable);
             if (msg.status_code != 200) {
+                report (operation, msg, bytes);
                 throw new LudusError.HTTP ("HTTP %u for POST %s".printf (msg.status_code, path));
             }
             return parse (bytes);
         }
 
         /* Authenticated PUT (JSON body) returning the parsed JSON root. */
-        public async Json.Node put_json (string path, Json.Node body,
+        public async Json.Node put_json (LudusEndpoints.Endpoint operation,
+                                         string path, Json.Node body,
                                          GLib.Cancellable? cancellable = null)
             throws GLib.Error {
             var gen = new Json.Generator ();
@@ -129,19 +138,21 @@ namespace Opensprogskole {
             var bytes = yield session.send_and_read_async (msg, Priority.DEFAULT,
                                                            cancellable);
             if (msg.status_code != 200) {
+                report (operation, msg, bytes);
                 throw new LudusError.HTTP ("HTTP %u for PUT %s".printf (msg.status_code, path));
             }
             return parse (bytes);
         }
 
         /* Authenticated DELETE. */
-        public async void delete (string path,
+        public async void delete (LudusEndpoints.Endpoint operation, string path,
                                   GLib.Cancellable? cancellable = null)
             throws GLib.Error {
             var msg = new Soup.Message ("DELETE", LudusConfig.API_GATEWAY + path);
             attach_auth (msg);
             yield session.send_and_read_async (msg, Priority.DEFAULT, cancellable);
             if (msg.status_code != 200) {
+                report (operation, msg, null);
                 throw new LudusError.HTTP ("HTTP %u for DELETE %s".printf (msg.status_code, path));
             }
         }
@@ -158,6 +169,15 @@ namespace Opensprogskole {
             if (institution_number != "") {
                 msg.request_headers.append ("InstitutionNumber", institution_number);
             }
+        }
+
+        /* Publish the failed exchange for the in-app error toast/dialog, like
+         * UmsClient.report. Only called for server-produced errors. */
+        private static void report (LudusEndpoints.Endpoint operation,
+                                    Soup.Message msg, GLib.Bytes? bytes) {
+            string operation_name = LudusEndpoints.describe (operation);
+            ErrorReporter.get_default ().report (
+                new ErrorDetails.from_message (msg, bytes, "", operation_name));
         }
 
         private static Json.Node? parse (GLib.Bytes bytes) throws GLib.Error {

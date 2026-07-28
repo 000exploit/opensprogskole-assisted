@@ -192,6 +192,52 @@ namespace Opensprogskole {
             return new LudusTokens.from_json (root.get_object ());
         }
 
+        /* The role path segment the API expects for a JWT role set, or null for
+         * an unrecognised role. Maps realm_access.roles → {KURSIST, LAERER,
+         * MEDARBEJDER}. */
+        public string? role_from_roles (string[] roles) {
+            foreach (string r in roles) {
+                if (r == "teacher")        return "LAERER";
+                if (r == "administration") return "MEDARBEJDER";
+                if (r == "student")        return "KURSIST";
+            }
+            return null;
+        }
+
+        /* Decode the id_token (JWT) payload into a Json.Object of its claims.
+         * Returns null for a malformed token. Used to extract `sub` (user id)
+         * and `realm_access.roles`. */
+        public Json.Object? decode_id_token (string id_token) {
+            string[] parts = id_token.split (".", 3);
+            if (parts.length != 3) {
+                return null;
+            }
+            string payload = parts[1];
+            // base64url → base64 (add padding, translate alphabet).
+            payload = payload.replace ("-", "+").replace ("/", "_");
+            int pad = (4 - (payload.length % 4)) % 4;
+            for (int i = 0; i < pad; i++) {
+                payload += "=";
+            }
+            uint8[] bytes;
+            try {
+                bytes = GLib.Base64.decode (payload);
+            } catch (GLib.Error e) {
+                return null;
+            }
+            var parser = new Json.Parser ();
+            try {
+                parser.load_from_data ((string) bytes, (ssize_t) bytes.length);
+            } catch (GLib.Error e) {
+                return null;
+            }
+            var root = parser.get_root ();
+            if (root == null || root.get_node_type () != Json.NodeType.OBJECT) {
+                return null;
+            }
+            return root.get_object ();
+        }
+
         // --- helpers ------------------------------------------------------------
 
         /* Base64url without padding (RFC 4648 §5), for PKCE + opaque tokens. */

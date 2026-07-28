@@ -36,14 +36,56 @@ namespace Opensprogskole {
 
         private LudusClient client = new LudusClient ();
         private LudusTokens? tokens = null;
+        // Role path segment (KURSIST / LAERER / MEDARBEJDER) from the JWT.
+        private string role = "KURSIST";
 
         public LudusProvider (School school) {
             this._school = school;
         }
 
         public void use_account (string username, Storage storage) {
-            // Scope authed API calls to the chosen school.
+            // Scope authed API calls to the chosen school + user.
             client.institution_number = number ();
+            client.user_id = username;
+        }
+
+        /* Populate client.user_id and `role` from the id_token claims. `sub` is
+         * the user id; realm_access.roles selects the API role path. Falls back
+         * to KURSIST if no recognisable role is present. */
+        private void apply_identity_from_token () {
+            if (tokens == null || tokens.id_token == "") {
+                return;
+            }
+            var claims = LudusOidc.decode_id_token (tokens.id_token);
+            if (claims == null) {
+                return;
+            }
+            string? sub = null;
+            if (claims.has_member ("sub")) {
+                sub = claims.get_string_member ("sub");
+            } else if (claims.has_member ("preferred_username")) {
+                sub = claims.get_string_member ("preferred_username");
+            }
+            if (sub != null && sub != "") {
+                client.user_id = sub;
+            }
+            if (claims.has_member ("realm_access")) {
+                var ra = claims.get_object_member ("realm_access");
+                if (ra.has_member ("roles")) {
+                    var roles_arr = ra.get_array_member ("roles");
+                    var list = new GenericArray<string> ();
+                    for (uint i = 0; i < roles_arr.get_length (); i++) {
+                        var node = roles_arr.get_element (i);
+                        if (node.get_node_type () == Json.NodeType.VALUE) {
+                            list.add (node.get_string ());
+                        }
+                    }
+                    string? r = LudusOidc.role_from_roles ((owned) list.data);
+                    if (r != null) {
+                        role = r;
+                    }
+                }
+            }
         }
 
         /* The school's institution number, carried in the School id as
@@ -106,7 +148,9 @@ namespace Opensprogskole {
             string code = LudusOidc.code_from_redirect (redirect, state);
             tokens = yield LudusOidc.exchange_code (client.soup, realm,
                                                     code, verifier, cancel);
-            client.access_token = tokens.access_token;
+            // The official app sends the id_token (not access_token) as Bearer.
+            client.bearer_token = tokens.id_token;
+            apply_identity_from_token ();
         }
 
         /* Resume from a stored {refresh_token}: swap it for a fresh access
@@ -119,7 +163,8 @@ namespace Opensprogskole {
             }
             tokens = yield LudusOidc.refresh (client.soup, realm (),
                                               refresh_token, null);
-            client.access_token = tokens.access_token;
+            client.bearer_token = tokens.id_token;
+            apply_identity_from_token ();
         }
 
         public GLib.Variant session_secret {
@@ -158,15 +203,24 @@ namespace Opensprogskole {
 
         // --- Reads: wired to the LUDUS endpoints (see LudusEndpoints) ----------
         //
-        // The endpoint paths are recovered from the app; parsing mirrors the UMS
-        // provider (Json.gobject_deserialize / from_json). IMPORTANT: no LUDUS
-        // response body survived the AOT compile, so the field mappings are
-        // UNVERIFIED — these fetch correctly but a live account is needed to
-        // confirm the shapes. Unexpected shapes degrade to empty rather than
-        // throw, so a mismatch shows "no data", not an error wall.
+        // Endpoint paths are recovered from the official app and now use the
+        // correct /rest/internal/mobile prefix + role + userId. Parsing mirrors
+        // the UMS provider (Json.gobject_deserialize / from_json). IMPORTANT:
+        // no LUDUS response body survived the AOT compile, so the field mappings
+        // are UNVERIFIED — a live account is needed to confirm the shapes.
+        // Unexpected shapes degrade to empty rather than throw, so a mismatch
+        // shows "no data", not an error wall.
 
         public async GLib.GenericArray<TimetableItem> load_timetable () throws GLib.Error {
-            var node = yield client.get_json (LudusEndpoints.TIMETABLE);
+            // /skema/v1/skemaElementer/{userId}/?fromDate=…&toDate=…
+            var today = new DateTime.now_local ();
+            var from = today.add_weeks (-2);
+            var to = today.add_weeks (4);
+            var sb = new GLib.StringBuilder (
+                LudusEndpoints.timetable_elements (client.user_id));
+            sb.append ("?fromDate=").append (from.format ("%F"));
+            sb.append ("&toDate=").append (to.format ("%F"));
+            var node = yield client.get_json (sb.str);
             if (node.get_node_type () == Json.NodeType.ARRAY) {
                 return TimetableItem.from_json_array (node.get_array ());
             }
@@ -175,7 +229,9 @@ namespace Opensprogskole {
 
         public async AbsenceData load_absence () throws GLib.Error {
             var data = new AbsenceData ();
-            var node = yield client.get_json (LudusEndpoints.ABSENCE);
+            // /fravaer/v1/bruger/{role}/{userId}/fravaersaarsager
+            var node = yield client.get_json (
+                LudusEndpoints.absence_reasons (client.user_id, role));
             if (node.get_node_type () == Json.NodeType.ARRAY) {
                 node.get_array ().foreach_element ((arr, i, element) => {
                     if (element.get_node_type () == Json.NodeType.OBJECT) {
@@ -186,10 +242,13 @@ namespace Opensprogskole {
             }
             // Attendance summary is a separate endpoint; best effort.
             try {
-                var overview = yield client.get_json (LudusEndpoints.ABSENCE_OVERVIEW);
-                if (overview.get_node_type () == Json.NodeType.OBJECT) {
+                var overview = yield client.get_json (
+                    LudusEndpoints.missing_absence_list (client.user_id, role));
+                if (overview.get_node_type () == Json.NodeType.ARRAY
+                        && overview.get_array ().get_length () > 0) {
                     data.summary = (AbsenceSummary) Json.gobject_deserialize (
-                        typeof (AbsenceSummary), overview);
+                        typeof (AbsenceSummary),
+                        overview.get_array ().get_element (0));
                 }
             } catch (GLib.Error e) {
                 warning ("ludus absence overview: %s", e.message);
@@ -204,14 +263,10 @@ namespace Opensprogskole {
         }
 
         public async UserInfoItem? load_user_info () throws GLib.Error {
-            var node = yield client.get_json (LudusEndpoints.STUDENT);
+            // /user/v1/{userId} — student profile.
+            var node = yield client.get_json (LudusEndpoints.user_base (client.user_id));
             if (node.get_node_type () == Json.NodeType.OBJECT) {
                 return (UserInfoItem) Json.gobject_deserialize (typeof (UserInfoItem), node);
-            }
-            if (node.get_node_type () == Json.NodeType.ARRAY
-                && node.get_array ().get_length () > 0) {
-                return (UserInfoItem) Json.gobject_deserialize (typeof (UserInfoItem),
-                    node.get_array ().get_element (0));
             }
             return null;
         }
@@ -221,14 +276,26 @@ namespace Opensprogskole {
             return null;
         }
 
-        /* No clear future-absence read endpoint yet — empty. */
+        /* Missing (future) absences for the student. */
         public async GLib.GenericArray<FutureAbsenceItem> load_future_absence ()
             throws GLib.Error {
-            return new GLib.GenericArray<FutureAbsenceItem> ();
+            var list = new GLib.GenericArray<FutureAbsenceItem> ();
+            var node = yield client.get_json (
+                LudusEndpoints.missing_absence_list (client.user_id, role));
+            if (node.get_node_type () == Json.NodeType.ARRAY) {
+                node.get_array ().foreach_element ((arr, i, element) => {
+                    if (element.get_node_type () == Json.NodeType.OBJECT) {
+                        list.add ((FutureAbsenceItem) Json.gobject_deserialize (
+                            typeof (FutureAbsenceItem), element));
+                    }
+                });
+            }
+            return list;
         }
 
         public async AbsenceSettings? load_absence_settings () throws GLib.Error {
-            var node = yield client.get_json (LudusEndpoints.ABSENCE_REASONS);
+            var node = yield client.get_json (
+                LudusEndpoints.absence_modify_access (client.user_id, role));
             if (node.get_node_type () == Json.NodeType.OBJECT) {
                 return (AbsenceSettings) Json.gobject_deserialize (
                     typeof (AbsenceSettings), node);
@@ -242,8 +309,8 @@ namespace Opensprogskole {
             return new AppConfig ();
         }
 
-        // --- Writes: endpoints known, but request bodies are unconfirmed, so
-        // these stay stubbed (posting a guessed body could send bad data).
+        // --- Writes: request bodies are best-effort (unverified against a live
+        // account).
 
         private GLib.Error not_mapped (string feature) {
             return new LudusError.NOT_MAPPED (
@@ -254,7 +321,7 @@ namespace Opensprogskole {
             throw not_mapped ("profile update");
         }
         public async bool update_user_image (GLib.Bytes image) throws GLib.Error {
-            throw not_mapped ("profile picture");   // /profile-picture
+            throw not_mapped ("profile picture");   // /students/v1/{id}/profile-picture
         }
         public async bool delete_pending_image () throws GLib.Error {
             throw not_mapped ("profile picture");
@@ -264,7 +331,7 @@ namespace Opensprogskole {
         }
         public async int create_future_absence (string reason, string start_iso,
                                                 string end_iso) throws GLib.Error {
-            throw not_mapped ("absence reporting");   // /absenceRegistration
+            throw not_mapped ("absence reporting");   // /lessons/v1/LAERER/{id}/absenceRegistration
         }
         public async void update_future_absence (int id, string reason,
                                                  string start_iso, string end_iso)

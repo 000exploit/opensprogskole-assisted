@@ -26,14 +26,16 @@ namespace Opensprogskole {
         NOT_MAPPED     // endpoint known but its response shape isn't wired yet
     }
 
-    /* Thin libsoup wrapper around the LUDUS API gateway. Holds the OIDC access
-     * token and attaches it as a Bearer to every authed call; the token itself
-     * is obtained/refreshed by LudusOidc, driven by LudusProvider. Speaks raw
-     * JSON — turning it into models is the provider's job.
+    /* Thin libsoup wrapper around the LUDUS API gateway. Holds the OIDC
+     * id_token (JWT) and attaches it as a Bearer to every authed call — the
+     * official app sends the *id_token*, not the access_token, as the Bearer.
+     * The token itself is obtained/refreshed by LudusOidc, driven by
+     * LudusProvider. Speaks raw JSON — turning it into models is the
+     * provider's job.
      *
-     * NOTE: the data endpoints' response shapes are not yet mapped (see
-     * docs/ludus-api.md); only the token plumbing and the unauthenticated
-     * school directory are wired. */
+     * NOTE: the data endpoints' response shapes are partially mapped (see
+     * docs/ludus-api.md). The token plumbing, the unauthenticated school
+     * directory, and the reads/wires wired in LudusProvider are live. */
     public class LudusClient : GLib.Object {
 
         private const uint REQUEST_TIMEOUT_SECONDS = 25;
@@ -42,7 +44,11 @@ namespace Opensprogskole {
             timeout = REQUEST_TIMEOUT_SECONDS
         };
 
-        public string access_token { get; set; default = ""; }
+        // The OIDC id_token (JWT) — sent as the Bearer. NOTE: this is the
+        // id_token, NOT the access_token; the official app uses id_token.
+        public string bearer_token { get; set; default = ""; }
+        // The authenticated user's id, inserted into path templates.
+        public string user_id { get; set; default = ""; }
         // The chosen school's institution number, sent on authed requests to
         // scope them (header name is a best guess — see docs/ludus-api.md).
         public string institution_number { get; set; default = ""; }
@@ -77,12 +83,7 @@ namespace Opensprogskole {
                                          GLib.Cancellable? cancellable = null)
             throws GLib.Error {
             var msg = new Soup.Message ("GET", LudusConfig.API_GATEWAY + path);
-            if (access_token != "") {
-                msg.request_headers.append ("Authorization", "Bearer " + access_token);
-            }
-            if (institution_number != "") {
-                msg.request_headers.append ("InstitutionNumber", institution_number);
-            }
+            attach_auth (msg);
             var bytes = yield session.send_and_read_async (msg, Priority.DEFAULT,
                                                            cancellable);
             if (msg.status_code != 200) {
@@ -95,8 +96,68 @@ namespace Opensprogskole {
             return root;
         }
 
+        /* Authenticated POST (JSON body) returning the parsed JSON root. */
+        public async Json.Node post_json (string path, Json.Node body,
+                                          GLib.Cancellable? cancellable = null)
+            throws GLib.Error {
+            var gen = new Json.Generator ();
+            gen.root = body;
+            string json = gen.to_data (null);
+            var msg = new Soup.Message ("POST", LudusConfig.API_GATEWAY + path);
+            attach_auth (msg);
+            msg.set_request_body_from_bytes ("application/json; charset=UTF-8",
+                                             new Bytes (json.data));
+            var bytes = yield session.send_and_read_async (msg, Priority.DEFAULT,
+                                                           cancellable);
+            if (msg.status_code != 200) {
+                throw new LudusError.HTTP ("HTTP %u for POST %s".printf (msg.status_code, path));
+            }
+            return parse (bytes);
+        }
+
+        /* Authenticated PUT (JSON body) returning the parsed JSON root. */
+        public async Json.Node put_json (string path, Json.Node body,
+                                         GLib.Cancellable? cancellable = null)
+            throws GLib.Error {
+            var gen = new Json.Generator ();
+            gen.root = body;
+            string json = gen.to_data (null);
+            var msg = new Soup.Message ("PUT", LudusConfig.API_GATEWAY + path);
+            attach_auth (msg);
+            msg.set_request_body_from_bytes ("application/json; charset=UTF-8",
+                                             new Bytes (json.data));
+            var bytes = yield session.send_and_read_async (msg, Priority.DEFAULT,
+                                                           cancellable);
+            if (msg.status_code != 200) {
+                throw new LudusError.HTTP ("HTTP %u for PUT %s".printf (msg.status_code, path));
+            }
+            return parse (bytes);
+        }
+
+        /* Authenticated DELETE. */
+        public async void delete (string path,
+                                  GLib.Cancellable? cancellable = null)
+            throws GLib.Error {
+            var msg = new Soup.Message ("DELETE", LudusConfig.API_GATEWAY + path);
+            attach_auth (msg);
+            yield session.send_and_read_async (msg, Priority.DEFAULT, cancellable);
+            if (msg.status_code != 200) {
+                throw new LudusError.HTTP ("HTTP %u for DELETE %s".printf (msg.status_code, path));
+            }
+        }
+
         public void abort () {
             session.abort ();
+        }
+
+        /* Attach the Bearer token (id_token) and institution scoping header. */
+        private void attach_auth (Soup.Message msg) {
+            if (bearer_token != "") {
+                msg.request_headers.append ("Authorization", "Bearer " + bearer_token);
+            }
+            if (institution_number != "") {
+                msg.request_headers.append ("InstitutionNumber", institution_number);
+            }
         }
 
         private static Json.Node? parse (GLib.Bytes bytes) throws GLib.Error {
